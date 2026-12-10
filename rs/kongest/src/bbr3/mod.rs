@@ -448,6 +448,10 @@ pub(crate) struct Bbr3 {
     /// moved, which lets the due ProbeRTT be skipped. A flow that never ran out of data keeps
     /// entering ProbeRTT, where competing BBR flows converge.
     probe_rtt_skip_app_limited: bool,
+    /// Whether the flow has data waiting as an ACK arrives, and since when. A due skip waits out
+    /// a short spell of it, as a keyframe's burst is, and one of [`APP_LIMITED_CYCLE`] denies
+    /// the skip.
+    backlog: Backlog,
     /// Set once loss or CE signalled congestion since BBR.min_rtt_stamp last moved, holding the
     /// lowest RTT sample since the latest signal. Above [`SIMILAR_MIN_RTT`] of BBR.min_rtt, it
     /// denies a skip: the flow shares a full queue whose delay only ProbeRTT re-measures, and
@@ -575,6 +579,18 @@ pub(crate) struct Bbr3 {
 struct RttStepDown {
     phase: StepDownPhase,
     round: StepDownRound,
+}
+
+/// Whether the flow has data waiting, from the transport's application-limited reports.
+#[derive(Debug, Clone, Copy)]
+enum Backlog {
+    /// The transport reported the flow application-limited since the last ACK. The report
+    /// carries no time, so the next ACK takes it.
+    Reported,
+    /// The last ACK came with a report, or with one since the ACK before it.
+    Starved,
+    /// No report has come since the ACK before this one, which arrived at this time.
+    Since(Instant),
 }
 
 /// Lifecycle of the RTT-based lossless capacity-drop detector.
@@ -722,6 +738,7 @@ impl Bbr3 {
             probe_rtt_duration: Duration::from_millis(PROBE_RTT_DURATION_MS),
             probe_rtt_cwnd: u64::MAX,
             probe_rtt_skip_app_limited: false,
+            backlog: Backlog::Starved,
             probe_rtt_congested: None,
             undo_probe_rtt_congested: None,
             rs: None,
@@ -1354,6 +1371,14 @@ impl Bbr3 {
     /// base RTT that rose is learned without ProbeRTT: an application-limited flow keeps little
     /// queue of its own in its samples. An idle restart keeps the draft's free refresh instead,
     /// sampling the drained path directly.
+    ///
+    /// The flow must also be starved as the expiry falls due, not only earlier in the window.
+    /// While the transport has gone without an application-limited report the due expiry waits,
+    /// as through a keyframe's burst, and once that has lasted [`APP_LIMITED_CYCLE`] the flow has
+    /// data waiting as a bulk flow does, and enters ProbeRTT as the draft has it. A base RTT that
+    /// rose past what the window covers leaves the flow window-limited at a window sized from the
+    /// old BBR.min_rtt: skipping then would adopt a sample from before the rise and hold the old
+    /// minimum for another window while the backlog grew.
     fn update_min_rtt(&mut self, now: Instant) {
         self.min_rtt_expired = self
             .min_rtt_stamp
@@ -1370,7 +1395,19 @@ impl Bbr3 {
         let queued = self.probe_rtt_congested.is_some_and(|congested| {
             congested.as_secs_f64() > self.min_rtt.as_secs_f64() * SIMILAR_MIN_RTT
         });
-        if self.min_rtt_expired && !self.idle_restart && self.skips_probe_rtt() && !queued {
+        let skips = self.min_rtt_expired && !self.idle_restart && self.skips_probe_rtt() && !queued;
+        let waits = match self.backlog {
+            Backlog::Since(since) => since
+                .checked_add(APP_LIMITED_CYCLE)
+                .is_none_or(|end| now < end),
+            Backlog::Reported | Backlog::Starved => false,
+        };
+        if skips && waits {
+            // No verdict yet: the expiry stays due, and this ACK neither skips nor enters
+            // ProbeRTT.
+            self.min_rtt_expired = false;
+        }
+        if skips && !matches!(self.backlog, Backlog::Since(_)) {
             self.min_rtt_expired = false;
             self.min_rtt = Ord::min(self.later_min_rtt, rate_sample.rtt);
             self.set_min_rtt_stamp(now);
@@ -2203,6 +2240,7 @@ impl Controller for Bbr3 {
         }
         delivery.mark_app_limited(in_flight);
         self.probe_rtt_skip_app_limited = true;
+        self.backlog = Backlog::Reported;
     }
 
     /// Marks C.app_limited in Startup, so the probe's duplicates never end it.
@@ -2239,6 +2277,12 @@ impl Controller for Bbr3 {
             delivery.mark_app_limited(ack.in_flight);
             self.probe_rtt_skip_app_limited = true;
         }
+        self.backlog = match self.backlog {
+            _ if ack.app_limited => Backlog::Starved,
+            Backlog::Reported => Backlog::Starved,
+            Backlog::Starved => Backlog::Since(ack.now),
+            since @ Backlog::Since(_) => since,
+        };
         self.ack_rs = Sample::from_ack(delivery, &ack, self.min_rtt);
         self.delivered = delivery.delivered();
         // Linux marks an ACK's losses after counting its deliveries, so the rounds they start
@@ -8000,6 +8044,17 @@ mod test {
         rtt_ns: impl Fn(u64) -> u64,
         starved: bool,
     ) -> u64 {
+        pipeline_while(sim, from_ns, to_ns, rtt_ns, |_| starved)
+    }
+
+    /// [`pipeline`], starved after each send at a time `starved` holds for.
+    fn pipeline_while(
+        sim: &mut Sim,
+        from_ns: u64,
+        to_ns: u64,
+        rtt_ns: impl Fn(u64) -> u64,
+        starved: impl Fn(u64) -> bool,
+    ) -> u64 {
         let mut acks = VecDeque::new();
         let mut entries = 0;
         for now in (from_ns..to_ns).step_by(MS as usize) {
@@ -8012,7 +8067,7 @@ mod test {
             }
             acks.push_back((sim.pn, now + rtt_ns(now)));
             sim.send(now, 1);
-            if starved {
+            if starved(now) {
                 sim.starve();
             }
         }
@@ -8040,6 +8095,66 @@ mod test {
         assert_eq!(pipeline(&mut sim, 15_000 * MS, 21_000 * MS, rtt, true), 0);
         assert_eq!(sim.bbr.min_rtt, Duration::from_millis(20));
         assert!(sim.bbr.min_rtt_stamp.unwrap() > sim.at(20_000 * MS));
+    }
+
+    /// A flow that ran out of data early in the window and has had data waiting since is not the
+    /// application-limited flow the skip is for. It enters the due ProbeRTT, so BBR.min_rtt
+    /// follows a base RTT that rose within one window, where a skip would have adopted a sample
+    /// from before the rise.
+    #[test]
+    fn backlogged_flow_enters_the_due_probe_rtt() {
+        let mut sim = probed();
+        assert_eq!(sim.bbr.min_rtt, Duration::from_millis(10));
+        let rtt = |send_ns| {
+            if send_ns < 1000 * MS {
+                10 * MS
+            } else {
+                20 * MS
+            }
+        };
+        // Starved for the first second, then data waiting until the filter expires at 10 s.
+        let starved = |now| now < 1000 * MS;
+        assert_eq!(
+            pipeline_while(&mut sim, 10 * MS, 12_000 * MS, rtt, starved),
+            1
+        );
+        assert_eq!(sim.bbr.min_rtt, Duration::from_millis(20));
+    }
+
+    /// A due skip waits while the flow has had data waiting for less than `APP_LIMITED_CYCLE`,
+    /// as through a keyframe's burst, and skips once the flow next runs out of data.
+    #[test]
+    fn skip_waits_out_a_short_backlog() {
+        let mut sim = probed();
+        let rtt = |_| 10 * MS;
+        // Data waiting across the expiry at 10 s: neither a skip nor ProbeRTT yet.
+        let starved = |now| now < 9_500 * MS;
+        assert_eq!(
+            pipeline_while(&mut sim, 10 * MS, 11_000 * MS, rtt, starved),
+            0
+        );
+        assert!(sim.bbr.min_rtt_stamp.unwrap() < sim.at(1000 * MS));
+        assert_eq!(pipeline(&mut sim, 11_000 * MS, 11_100 * MS, rtt, true), 0);
+        assert!(sim.bbr.min_rtt_stamp.unwrap() > sim.at(11_000 * MS));
+    }
+
+    /// The wait ends in ProbeRTT once the flow has had data waiting for `APP_LIMITED_CYCLE`.
+    #[test]
+    fn backlog_of_a_cycle_ends_the_wait_in_probe_rtt() {
+        let cycle = APP_LIMITED_CYCLE.as_nanos() as u64;
+        let mut sim = probed();
+        let rtt = |_| 10 * MS;
+        // The spell begins with the first ACK after the last report, within a round of 9.5 s.
+        let starved = |now| now < 9_500 * MS;
+        let spent = 9_500 * MS + cycle;
+        assert_eq!(
+            pipeline_while(&mut sim, 10 * MS, spent - 100 * MS, rtt, starved),
+            0
+        );
+        assert_eq!(
+            pipeline(&mut sim, spent - 100 * MS, spent + 100 * MS, rtt, false),
+            1
+        );
     }
 
     /// Loss or CE in the interval, with every later sample above [`SIMILAR_MIN_RTT`] of
