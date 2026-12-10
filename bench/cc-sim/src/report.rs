@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::sim::Path;
 use crate::stack::{Lost, Variant};
-use crate::workload::{self, BulkRun, Frames, MediaRun, Recovery, SimulcastRun, StepRun, Steps};
+use crate::workload::{self, BulkRun, Frames, MediaRun, Recovery, RiseRun, SimulcastRun, StepRun, Steps};
 
 pub const BEGIN: &str = "<!-- cc-sim results begin -->";
 pub const END: &str = "<!-- cc-sim results end -->";
@@ -175,6 +175,19 @@ const SIMULCAST: Steps = Steps {
 	up: Duration::from_secs(30),
 	end: Duration::from_secs(50),
 };
+
+/// The round trips the RTT-rise table rises to from [`RTT`], in ms
+const RISES: [u64; 3] = [120, 200, 300];
+/// When each seed's round trip rises: a third of BBR's 10 s min-RTT filter apart, since where
+/// the rise lands in that window decides how long the old minimum outlives it
+const RISE_AT: [Duration; 3] = [
+	Duration::from_millis(10_000),
+	Duration::from_millis(13_333),
+	Duration::from_millis(16_667),
+];
+/// Long enough after the latest rise for a BBR to refresh its min-RTT twice and regrow its
+/// estimate
+const RISE: Duration = Duration::from_secs(70);
 
 fn simulcast(variant: Variant, seed: u64, competing: bool) -> Result<SimulcastRun, Lost> {
 	// 4x BDP at 4 Mbit/s: 80 KB, which queues 1.3 s at 500 kbit/s.
@@ -347,6 +360,53 @@ pub fn scorecard() -> String {
 				frames_cells(&frames),
 				optional(&entries, |n| format!("{n:.1}")),
 				mean(runs.iter().map(|r| r.standing))
+			)
+			.unwrap();
+		}
+		writeln!(w).unwrap();
+	}
+
+	writeln!(w, "### RTT rise\n").unwrap();
+	writeln!(
+		w,
+		"The same 2 Mbit/s stream, alone, for {} s over the 4 Mbit/s 16x BDP queue. Its round trip rises from {} ms to the table's value and stays there; nothing is lost and the rate never changes. Each row is the mean over the seeds and over rises at {} s, since where a rise lands in BBR's 10 s min-RTT filter decides how long the old minimum outlives it. Late for: from the rise until the last frame that missed the {} ms deadline or never arrived; `stuck` when frames were still late in the run's last second. Lowest estimate: the least bandwidth the controller reported after the rise.\n",
+		RISE.as_secs(),
+		RTT.as_millis(),
+		RISE_AT.map(|at| format!("{:.1}", at.as_secs_f64())).join(", "),
+		workload::DEADLINE.as_millis(),
+	)
+	.unwrap();
+	for rtt in RISES {
+		writeln!(w, "#### {} -> {rtt} ms\n", RTT.as_millis()).unwrap();
+		writeln!(w, "| Stack | Late | Late for | Frame max (ms) | Lowest estimate (Mbit/s) | ProbeRTT entries |\n|---|---|---|---|---|---|").unwrap();
+		let latency = Duration::from_millis(rtt) / 2;
+		let runs = sweep(&variants, |v, s| {
+			RISE_AT
+				.iter()
+				.map(|&at| workload::rise(v, s, path(RATE, RTT, 16, false), latency, at, RISE))
+				.collect::<Result<Vec<_>, _>>()
+		});
+		for (variant, runs) in variants.iter().zip(&runs) {
+			let runs: Vec<&RiseRun> = match runs {
+				Ok(runs) => runs.iter().flatten().collect(),
+				Err(lost) => {
+					writeln!(w, "{}", lost_row(variant.label(), lost, 5)).unwrap();
+					continue;
+				}
+			};
+			let frames: Vec<&Frames> = runs.iter().map(|r| &r.frames).collect();
+			let late_for: Vec<_> = runs.iter().map(|r| r.late_for).collect();
+			let estimate: Vec<Option<f64>> = runs.iter().map(|r| r.estimate.map(|b| b as f64)).collect();
+			let entries: Vec<Option<f64>> = runs.iter().map(|r| r.probe_rtt.map(|n| n as f64)).collect();
+			writeln!(
+				w,
+				"| {} | {} | {} | {:.0} | {} | {} |",
+				variant.label(),
+				late(&frames),
+				converge(&late_for),
+				mean(frames.iter().map(|f| f.delay[2])),
+				optional(&estimate, |b| format!("{:.2}", b * 8.0 / 1e6)),
+				optional(&entries, |n| format!("{n:.1}")),
 			)
 			.unwrap();
 		}
