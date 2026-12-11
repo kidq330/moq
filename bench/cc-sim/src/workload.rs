@@ -353,14 +353,20 @@ pub struct MediaRun {
 /// How long after the last frame a run waits for stragglers
 const DRAIN: Duration = Duration::from_secs(5);
 
-/// A 2 Mbit/s 30 fps stream with 50 KB keyframes over `path` for `duration`, beside a
-/// [`COMPETITOR`] upload if `competing`
-pub fn media(variant: Variant, seed: u64, path: Path, duration: Duration, competing: bool) -> Result<MediaRun, Lost> {
+/// The size of frame `index` of the 2 Mbit/s stream: a 50 KB keyframe opens each group
+fn frame_size(index: u64) -> usize {
 	const BITRATE: u64 = 250_000;
 	const KEYFRAME: usize = 50_000;
 	let group = (BITRATE * GOP / FPS as u64) as usize;
-	let delta = (group - KEYFRAME) / (GOP as usize - 1);
+	match index.is_multiple_of(GOP) {
+		true => KEYFRAME,
+		false => (group - KEYFRAME) / (GOP as usize - 1),
+	}
+}
 
+/// A 2 Mbit/s 30 fps stream with 50 KB keyframes over `path` for `duration`, beside a
+/// [`COMPETITOR`] upload if `competing`
+pub fn media(variant: Variant, seed: u64, path: Path, duration: Duration, competing: bool) -> Result<MediaRun, Lost> {
 	let mut sim = Sim::new(path, seed);
 	let flow = sim.connect(variant, seed)?;
 	let competitor = match competing {
@@ -374,12 +380,7 @@ pub fn media(variant: Variant, seed: u64, path: Path, duration: Duration, compet
 	let interval = Duration::from_secs(1) / FPS;
 	let end = start + duration;
 	while sim.now() < end {
-		let size = if media.index.is_multiple_of(GOP) {
-			KEYFRAME
-		} else {
-			delta
-		};
-		media.send(&mut sim, size);
+		media.send(&mut sim, frame_size(media.index));
 		let next = start + (media.index as u32) * interval;
 		while sim.now() < next {
 			if let Some(upload) = &mut upload {
@@ -413,6 +414,88 @@ pub fn media(variant: Variant, seed: u64, path: Path, duration: Duration, compet
 		frames: frames(&media, sim.reads(flow)),
 		probe_rtt,
 		standing: percentile(&mut minima, 50.0),
+	})
+}
+
+/// One RTT-rise run's metrics
+#[derive(Debug, Clone, PartialEq)]
+pub struct RiseRun {
+	pub frames: Frames,
+	/// From the rise until the last frame sent that arrived past [`DEADLINE`] or never; zero if
+	/// none did, `None` if frames were still late in the run's last second
+	pub late_for: Option<Duration>,
+	/// The lowest bandwidth estimate after the rise, in bytes per second
+	pub estimate: Option<u64>,
+	pub probe_rtt: Option<u64>,
+}
+
+/// The 2 Mbit/s stream of [`media`] over `path` for `duration`, whose one-way latency becomes
+/// `latency` at `at` and stays there
+///
+/// Nothing is lost and the path's rate never changes, so a controller that falls behind does so
+/// on its own model of the path.
+pub fn rise(
+	variant: Variant,
+	seed: u64,
+	path: Path,
+	latency: Duration,
+	at: Duration,
+	duration: Duration,
+) -> Result<RiseRun, Lost> {
+	let mut sim = Sim::new(path, seed);
+	let flow = sim.connect(variant, seed)?;
+	let start = sim.now();
+	let entries = sim.flow(flow).stats().probe_rtt_entries;
+	let mut media = Media::new(flow);
+	let interval = Duration::from_secs(1) / FPS;
+	let end = start + duration;
+	let rise = start + at;
+	let mut estimate: Option<u64> = None;
+	while sim.now() < end {
+		if sim.now() >= rise
+			&& let Some(bandwidth) = sim.flow(flow).stats().bandwidth
+		{
+			estimate = Some(estimate.map_or(bandwidth, |lowest| lowest.min(bandwidth)));
+		}
+		media.send(&mut sim, frame_size(media.index));
+		let next = start + (media.index as u32) * interval;
+		while sim.now() < next {
+			media.expire(&mut sim);
+			// Rise exactly on the boundary.
+			let boundary = if sim.now() < rise { next.min(rise) } else { next };
+			sim.run_until((sim.now() + TICK).min(boundary))?;
+			if sim.now() >= rise {
+				sim.set_latency(latency);
+			}
+		}
+	}
+	media.finish(&mut sim);
+	let probe_rtt = sim
+		.flow(flow)
+		.stats()
+		.probe_rtt_entries
+		.zip(entries)
+		.map(|(after, before)| after - before);
+	while sim.now() < end + DRAIN {
+		media.expire(&mut sim);
+		sim.run_until((sim.now() + TICK).min(end + DRAIN))?;
+	}
+
+	let last_late = media
+		.frames
+		.iter()
+		.zip(media.delays(sim.reads(flow)))
+		.rfind(|(frame, delay)| frame.sent >= rise && delay.is_none_or(|d| d > DEADLINE))
+		.map(|(frame, _)| frame.sent);
+	Ok(RiseRun {
+		frames: frames(&media, sim.reads(flow)),
+		late_for: match last_late {
+			None => Some(Duration::ZERO),
+			Some(sent) if sent + Duration::from_secs(1) >= end => None,
+			Some(sent) => Some(sent - rise),
+		},
+		estimate,
+		probe_rtt,
 	})
 }
 

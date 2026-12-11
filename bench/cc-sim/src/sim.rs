@@ -170,6 +170,13 @@ impl Sim {
 		self.bottleneck_mut().set_rate(rate);
 	}
 
+	/// Delays every datagram sent from now on by `latency` each way, as a route change does
+	///
+	/// Datagrams already on the path keep the delay they left with, so a fall would reorder them.
+	pub fn set_latency(&mut self, latency: Duration) {
+		self.latency = latency;
+	}
+
 	fn bottleneck_mut(&mut self) -> &mut Bottleneck {
 		self.forward.bottleneck.as_mut().expect("bottleneck")
 	}
