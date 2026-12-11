@@ -41,7 +41,7 @@ Headline metrics as of the commit that last refreshed the scorecard:
 - Open gaps for the audit quest:
   - Beside a CUBIC upload, kuic KBR takes 7.0 s to step down where kuic BBR3 takes 2.4 s. Both sit on the bottom rung or one above it before the drop, their estimates within a few percent of the 1 Mbit/s rung's hysteresis line (106 KB/s): per seed, KBR took 0.03 / 14.5 / 6.5 s and BBR3 0.03 / 7.0 / 0.03 s, with KBR's estimate settling about 5% higher. Frame p99, late frames, and the competitor's share stay within a few percent.
   - kuic KBR and BBR3 keep about a third of the link beside a CUBIC upload (noq BBR3 keeps 0.43).
-  - An RTT rise from 40 to 200 ms, with no loss and no rate change, leaves kuic KBR delivering a 2 Mbit/s stream late for 8.9 s (215 of 2101 frames late, 40 of them dropped) while its estimate falls to 1.47 Mbit/s, as with the ProbeRTT skip off (9.0 s) and near noq 1.3.5 BBR3 (7.6 s); CUBIC and quinn BBRv1 are never late. `BBR.min_rtt` keeps the old 40 ms until its 10 s filter expires, and the window sized from it cannot carry the stream. Before a due skip needed the flow starved, it adopted a sample from before the rise for one more window, and KBR was late for 19.9 s. A rise to 120 ms costs nothing.
+  - An RTT rise from 40 to 200 ms, with no loss and no rate change, leaves kuic KBR delivering a 2 Mbit/s stream late for 8.9 s (215 of 2101 frames late, 40 of them dropped) while its estimate falls to 1.47 Mbit/s, as with the ProbeRTT skip off (9.0 s) and near noq 1.3.5 BBR3 (7.6 s); CUBIC and quinn BBRv1 are never late. `BBR.min_rtt` keeps the old 40 ms until its 10 s filter expires, and the window sized from it cannot carry the stream. A rise to 120 ms costs nothing.
 
 ## Scorecard
 
@@ -205,16 +205,16 @@ A 2 Mbit/s 30 fps stream with a 50 KB keyframe every 2 s, one stream per group, 
 
 ### RTT rise
 
-The same 2 Mbit/s stream, alone, for 70 s over the 4 Mbit/s 16x BDP queue. Its round trip rises from 40 ms to the table's value and stays there; nothing is lost and the rate never changes. Each row is the mean over the seeds and over rises at 10.0, 13.3, 16.7 s, since where a rise lands in BBR's 10 s min-RTT filter decides how long the old minimum outlives it. Late for: from the rise until the last frame that missed the 400 ms deadline or never arrived; `stuck` when frames were still late in the run's last second. Lowest estimate: the least bandwidth the controller reported after the rise.
+The same 2 Mbit/s stream, alone, for 70 s over the 4 Mbit/s 16x BDP queue. Its round trip rises from 40 ms to the table's value and stays there; nothing is lost and the rate never changes. Each row is the mean over the seeds and over rises at 10.0, 13.3, 16.7 s, since where a rise lands in BBR's 10 s min-RTT filter decides how long the old minimum outlives it. Late for: from the rise until the last frame that missed the 400 ms deadline or never arrived; `stuck` when frames were still late in the run's last second. Lowest estimate: the least bandwidth the controller reported after the rise. quinn BBRv1 reports 0: its estimator discards application-limited samples, and this stream never fills its window.
 
 #### 40 -> 120 ms
 
 | Stack | Late | Late for | Frame max (ms) | Lowest estimate (Mbit/s) | ProbeRTT entries |
 |---|---|---|---|---|---|
-| kuic KBR | 0.0 (0.0 dropped) / 2101 | 0.00 s | 199 | 3.14 | 0.0 |
+| kuic KBR | 0.0 (0.0 dropped) / 2101 | 0.00 s | 179 | 3.43 | 0.0 |
 | kuic KBR, ProbeRTT skip off | 0.0 (0.0 dropped) / 2101 | 0.00 s | 331 | 3.42 | 7.0 |
-| kuic KBR, aged estimate off | 0.0 (0.0 dropped) / 2101 | 0.00 s | 199 | 4.00 | 0.0 |
-| kuic BBR3 | 0.0 (0.0 dropped) / 2101 | 0.00 s | 199 | 3.14 | 0.0 |
+| kuic KBR, aged estimate off | 0.0 (0.0 dropped) / 2101 | 0.00 s | 179 | 4.00 | 0.0 |
+| kuic BBR3 | 0.0 (0.0 dropped) / 2101 | 0.00 s | 179 | 3.43 | 0.0 |
 | kuic CUBIC | 0.0 (0.0 dropped) / 2101 | 0.00 s | 163 | N/A | N/A |
 | noq 1.3.5 BBR3 | 0.0 (0.0 dropped) / 2101 | 0.00 s | 326 | 4.00 | 12.9 |
 | noq 1.3.5 CUBIC | 0.0 (0.0 dropped) / 2101 | 0.00 s | 163 | N/A | N/A |

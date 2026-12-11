@@ -178,8 +178,8 @@ const SIMULCAST: Steps = Steps {
 
 /// The round trips the RTT-rise table rises to from [`RTT`], in ms
 const RISES: [u64; 3] = [120, 200, 300];
-/// When each seed's round trip rises: a third of BBR's 10 s min-RTT filter apart, since where
-/// the rise lands in that window decides how long the old minimum outlives it
+/// When the round trip rises, each seed running every one: a third of BBR's 10 s min-RTT filter
+/// apart, since where the rise lands in that window decides how long the old minimum outlives it
 const RISE_AT: [Duration; 3] = [
 	Duration::from_millis(10_000),
 	Duration::from_millis(13_333),
@@ -369,7 +369,7 @@ pub fn scorecard() -> String {
 	writeln!(w, "### RTT rise\n").unwrap();
 	writeln!(
 		w,
-		"The same 2 Mbit/s stream, alone, for {} s over the 4 Mbit/s 16x BDP queue. Its round trip rises from {} ms to the table's value and stays there; nothing is lost and the rate never changes. Each row is the mean over the seeds and over rises at {} s, since where a rise lands in BBR's 10 s min-RTT filter decides how long the old minimum outlives it. Late for: from the rise until the last frame that missed the {} ms deadline or never arrived; `stuck` when frames were still late in the run's last second. Lowest estimate: the least bandwidth the controller reported after the rise.\n",
+		"The same 2 Mbit/s stream, alone, for {} s over the 4 Mbit/s 16x BDP queue. Its round trip rises from {} ms to the table's value and stays there; nothing is lost and the rate never changes. Each row is the mean over the seeds and over rises at {} s, since where a rise lands in BBR's 10 s min-RTT filter decides how long the old minimum outlives it. Late for: from the rise until the last frame that missed the {} ms deadline or never arrived; `stuck` when frames were still late in the run's last second. Lowest estimate: the least bandwidth the controller reported after the rise. quinn BBRv1 reports 0: its estimator discards application-limited samples, and this stream never fills its window.\n",
 		RISE.as_secs(),
 		RTT.as_millis(),
 		RISE_AT.map(|at| format!("{:.1}", at.as_secs_f64())).join(", "),

@@ -452,6 +452,10 @@ pub(crate) struct Bbr3 {
     /// a short spell of it, as a keyframe's burst is, and one of [`APP_LIMITED_CYCLE`] denies
     /// the skip.
     backlog: Backlog,
+    /// Set once a due skip has waited on a backlog, holding the lowest RTT sample since the wait
+    /// began. A skip that ends the wait adopts it in place of `later_min_rtt` where the two
+    /// disagree: the window's samples may predate the backlog and whatever caused it.
+    waited_min_rtt: Option<Duration>,
     /// Set once loss or CE signalled congestion since BBR.min_rtt_stamp last moved, holding the
     /// lowest RTT sample since the latest signal. Above [`SIMILAR_MIN_RTT`] of BBR.min_rtt, it
     /// denies a skip: the flow shares a full queue whose delay only ProbeRTT re-measures, and
@@ -589,7 +593,8 @@ enum Backlog {
     Reported,
     /// The last ACK came with a report, or with one since the ACK before it.
     Starved,
-    /// No report has come since the ACK before this one, which arrived at this time.
+    /// No report has come since the ACK before the one that arrived at this time: the first ACK
+    /// of the spell, which every later ACK without a report extends.
     Since(Instant),
 }
 
@@ -739,6 +744,7 @@ impl Bbr3 {
             probe_rtt_cwnd: u64::MAX,
             probe_rtt_skip_app_limited: false,
             backlog: Backlog::Starved,
+            waited_min_rtt: None,
             probe_rtt_congested: None,
             undo_probe_rtt_congested: None,
             rs: None,
@@ -1379,6 +1385,14 @@ impl Bbr3 {
     /// rose past what the window covers leaves the flow window-limited at a window sized from the
     /// old BBR.min_rtt: skipping then would adopt a sample from before the rise and hold the old
     /// minimum for another window while the backlog grew.
+    ///
+    /// A skip that ends a wait adopts the lowest sample since the wait began in place of the
+    /// window's, where it sits above [`SIMILAR_MIN_RTT`] of the window's. One empty poll is
+    /// enough to end a wait, and such a flow drains its queue for an instant without the window
+    /// having stopped limiting it, so the window's samples may all be from before the rise. The
+    /// samples of the wait are at most [`APP_LIMITED_CYCLE`] old. They may hold some of the
+    /// backlog's own queue, which the next lower sample corrects at once, where a minimum
+    /// adopted too low stands for a whole window.
     fn update_min_rtt(&mut self, now: Instant) {
         self.min_rtt_expired = self
             .min_rtt_stamp
@@ -1396,22 +1410,35 @@ impl Bbr3 {
             congested.as_secs_f64() > self.min_rtt.as_secs_f64() * SIMILAR_MIN_RTT
         });
         let skips = self.min_rtt_expired && !self.idle_restart && self.skips_probe_rtt() && !queued;
-        let waits = match self.backlog {
-            Backlog::Since(since) => since
-                .checked_add(APP_LIMITED_CYCLE)
-                .is_none_or(|end| now < end),
-            Backlog::Reported | Backlog::Starved => false,
-        };
-        if skips && waits {
-            // No verdict yet: the expiry stays due, and this ACK neither skips nor enters
-            // ProbeRTT.
-            self.min_rtt_expired = false;
+        if skips {
+            match self.backlog {
+                // No verdict yet: the expiry stays due, and this ACK neither skips nor enters
+                // ProbeRTT.
+                Backlog::Since(since)
+                    if since
+                        .checked_add(APP_LIMITED_CYCLE)
+                        .is_none_or(|end| now < end) =>
+                {
+                    self.min_rtt_expired = false;
+                    let waited = self.waited_min_rtt.unwrap_or(rate_sample.rtt);
+                    self.waited_min_rtt = Some(Ord::min(waited, rate_sample.rtt));
+                }
+                // Data has waited for a whole cycle: the expiry enters ProbeRTT below.
+                Backlog::Since(_) => {}
+                Backlog::Reported | Backlog::Starved => {
+                    self.min_rtt_expired = false;
+                    // The wait's samples replace the window's only where the two disagree.
+                    let risen = self.waited_min_rtt.filter(|waited| {
+                        waited.as_secs_f64() > self.later_min_rtt.as_secs_f64() * SIMILAR_MIN_RTT
+                    });
+                    let window = risen.unwrap_or(self.later_min_rtt);
+                    self.min_rtt = Ord::min(window, rate_sample.rtt);
+                    self.set_min_rtt_stamp(now);
+                    return;
+                }
+            }
         }
-        if skips && !matches!(self.backlog, Backlog::Since(_)) {
-            self.min_rtt_expired = false;
-            self.min_rtt = Ord::min(self.later_min_rtt, rate_sample.rtt);
-            self.set_min_rtt_stamp(now);
-        } else if rate_sample.rtt < self.min_rtt || self.min_rtt_expired {
+        if rate_sample.rtt < self.min_rtt || self.min_rtt_expired {
             self.min_rtt = rate_sample.rtt;
             self.set_min_rtt_stamp(now);
         } else {
@@ -1424,6 +1451,7 @@ impl Bbr3 {
     fn set_min_rtt_stamp(&mut self, now: Instant) {
         self.min_rtt_stamp = Some(now);
         self.later_min_rtt = Duration::from_secs(u64::MAX);
+        self.waited_min_rtt = None;
         self.probe_rtt_skip_app_limited = false;
         self.probe_rtt_congested = None;
         self.undo_probe_rtt_congested = None;
@@ -8055,6 +8083,19 @@ mod test {
         rtt_ns: impl Fn(u64) -> u64,
         starved: impl Fn(u64) -> bool,
     ) -> u64 {
+        pipeline_with(sim, from_ns, to_ns, rtt_ns, starved, |_| false)
+    }
+
+    /// [`pipeline_while`], with nothing to send at a time `empty` holds for: the flow reports an
+    /// empty poll in place of the send, which a report after a send that fills the window is not.
+    fn pipeline_with(
+        sim: &mut Sim,
+        from_ns: u64,
+        to_ns: u64,
+        rtt_ns: impl Fn(u64) -> u64,
+        starved: impl Fn(u64) -> bool,
+        empty: impl Fn(u64) -> bool,
+    ) -> u64 {
         let mut acks = VecDeque::new();
         let mut entries = 0;
         for now in (from_ns..to_ns).step_by(MS as usize) {
@@ -8064,6 +8105,10 @@ mod test {
                 sim.ack(ack_ns, [pn], false);
                 entries +=
                     (before != BbrState::ProbeRtt && sim.bbr.state == BbrState::ProbeRtt) as u64;
+            }
+            if empty(now) {
+                sim.starve();
+                continue;
             }
             acks.push_back((sim.pn, now + rtt_ns(now)));
             sim.send(now, 1);
@@ -8076,6 +8121,7 @@ mod test {
 
     /// An application-limited flow skips every due ProbeRTT, and each skip adopts the lowest RTT
     /// of the window that expired, so BBR.min_rtt follows a base RTT that rose within two windows.
+    /// A backlog as an expiry falls due adds at most `APP_LIMITED_CYCLE` to each.
     #[test]
     fn app_limited_skips_probe_rtt() {
         let mut sim = probed();
@@ -8136,6 +8182,38 @@ mod test {
         assert!(sim.bbr.min_rtt_stamp.unwrap() < sim.at(1000 * MS));
         assert_eq!(pipeline(&mut sim, 11_000 * MS, 11_100 * MS, rtt, true), 0);
         assert!(sim.bbr.min_rtt_stamp.unwrap() > sim.at(11_000 * MS));
+    }
+
+    /// A backlogged flow whose queue empties for an instant during the wait skips, and the skip
+    /// adopts the lowest sample of the wait. The window's lowest is from before the base RTT
+    /// rose, and adopting it would hold the old minimum for another window.
+    /// `skip_waits_out_a_short_backlog` has the wait whose samples agree with the window's.
+    #[test]
+    fn skip_after_a_wait_adopts_the_waits_samples() {
+        for poll_ns in [10_500 * MS, 11_900 * MS] {
+            let mut sim = probed();
+            let rtt = |send_ns| {
+                if send_ns < 1000 * MS {
+                    10 * MS
+                } else {
+                    20 * MS
+                }
+            };
+            // Starved for the first second, then data waiting but for two instants: one before
+            // the filter expires at 10 s, which starts the wait's spell, and one in the wait.
+            let starved = |now| now < 1000 * MS;
+            let empty = |now: u64| {
+                [9_000 * MS, poll_ns]
+                    .iter()
+                    .any(|&poll| (poll..poll + 5 * MS).contains(&now))
+            };
+            assert_eq!(
+                pipeline_with(&mut sim, 10 * MS, poll_ns + 100 * MS, rtt, starved, empty),
+                0
+            );
+            assert_eq!(sim.bbr.min_rtt, Duration::from_millis(20));
+            assert!(sim.bbr.min_rtt_stamp.unwrap() > sim.at(poll_ns));
+        }
     }
 
     /// The wait ends in ProbeRTT once the flow has had data waiting for `APP_LIMITED_CYCLE`.
